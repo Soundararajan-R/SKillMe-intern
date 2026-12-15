@@ -1,6 +1,7 @@
-"""Demonstrate an end-to-end Gemini function-calling round trip."""
+"""Run a Gemini support-ticket triage agent with local fictional-data tools."""
 
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -14,11 +15,26 @@ if ENV_FILE.is_file():
     load_dotenv(ENV_FILE)
 
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
-USER_PROMPT = (
-    "For order A123, tell me its shipment status and estimated delivery date, "
-    "and identify the customer by name and membership tier. Look up the order "
-    "first, then use its customer email to look up the customer before answering."
-)
+TICKETS_FILE = Path(__file__).with_name("tickets.json")
+MAX_TOOL_ROUNDS = 5
+LOGGER = logging.getLogger(__name__)
+SYSTEM_PROMPT = """You are a support-ticket triage assistant. For each ticket:
+1. Read the subject, body, customer email, and any order ID.
+2. Always call classify_ticket_category on the ticket text.
+3. Use lookup_order_status when order fulfillment context is useful. Use
+   check_refund_eligibility whenever the customer asks for a refund or money
+   back. Use lookup_customer only if customer details are needed to answer.
+4. Draft a concise, empathetic reply grounded only in the ticket and tool
+   results. Never promise a refund; report eligibility as a review/status, not
+   as an issued refund.
+5. Return only a JSON object with exactly these string fields:
+   {"category":"billing|shipping|bug|other","reply":"short reply"}.
+
+Choose shipping for missing, late, lost, or otherwise problematic deliveries,
+even when the customer requests a refund because of the delivery problem.
+Use billing for payment, charge, invoice, or refund issues that are not
+primarily delivery problems. Use bug for software errors and other for requests
+that do not fit those categories."""
 
 ORDERS = {
     "A123": {
@@ -92,6 +108,15 @@ CUSTOMERS = {
     },
 }
 
+REFUND_ELIGIBILITY = {
+    "A123": (False, "The order has shipped; a refund is not currently eligible."),
+    "B204": (True, "The order is still processing and is eligible for a refund review."),
+    "C317": (False, "The order was delivered; a refund is not currently eligible."),
+    "D408": (True, "The delayed order is eligible for a refund review."),
+    "E512": (False, "The order is out for delivery and is not currently eligible."),
+    "F629": (True, "The cancelled order is eligible for a refund review."),
+}
+
 
 def lookup_order_status(order_id: str) -> dict:
     """Return a fake order record, including a useful result for unknown IDs."""
@@ -117,6 +142,47 @@ def lookup_customer(email: str) -> dict:
         return {"email": normalized_email, "status": "not_found"}
 
     return {"email": normalized_email, **customer}
+
+
+def classify_ticket_category(text: str) -> str:
+    """Classify ticket text using simple keywords and delivery-first precedence."""
+    normalized_text = text.casefold()
+    bug_keywords = ("bug", "crash", "error", "broken", "not working", "freezes", "glitch")
+    shipping_keywords = (
+        "shipment", "shipping", "delivery", "delivered", "package", "parcel",
+        "tracking", "late", "lost", "missing", "carrier", "out for delivery",
+    )
+    billing_keywords = (
+        "billing", "bill", "charged", "charge", "payment", "invoice", "refund",
+        "refunded", "price", "subscription", "money back",
+    )
+
+    if any(keyword in normalized_text for keyword in bug_keywords):
+        return "bug"
+    if any(keyword in normalized_text for keyword in shipping_keywords):
+        return "shipping"
+    if any(keyword in normalized_text for keyword in billing_keywords):
+        return "billing"
+    return "other"
+
+
+def check_refund_eligibility(order_id: str) -> dict:
+    """Return fictional refund eligibility for a known order ID."""
+    normalized_id = order_id.strip().upper()
+    if not normalized_id:
+        return {"order_id": "", "status": "invalid_order_id", "eligible": False}
+
+    eligibility = REFUND_ELIGIBILITY.get(normalized_id)
+    if eligibility is None:
+        return {"order_id": normalized_id, "status": "not_found", "eligible": False}
+
+    eligible, reason = eligibility
+    return {
+        "order_id": normalized_id,
+        "status": "found",
+        "eligible": eligible,
+        "reason": reason,
+    }
 
 
 ORDER_STATUS_TOOL = {
@@ -151,7 +217,46 @@ CUSTOMER_TOOL = {
     },
 }
 
-TOOLS = [ORDER_STATUS_TOOL, CUSTOMER_TOOL]
+CATEGORY_TOOL = {
+    "type": "function",
+    "name": "classify_ticket_category",
+    "description": (
+        "Classify ticket text as billing, shipping, bug, or other using keyword "
+        "rules. Missing, late, lost, or problematic deliveries are shipping "
+        "even when a refund is requested because of the delivery problem."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "text": {
+                "type": "string",
+                "description": "The ticket subject and body.",
+            }
+        },
+        "required": ["text"],
+    },
+}
+
+REFUND_TOOL = {
+    "type": "function",
+    "name": "check_refund_eligibility",
+    "description": (
+        "Check whether a fictional order is eligible for a refund review. "
+        "This does not issue or promise a refund."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "order_id": {
+                "type": "string",
+                "description": "The customer's order ID.",
+            }
+        },
+        "required": ["order_id"],
+    },
+}
+
+TOOLS = [ORDER_STATUS_TOOL, CUSTOMER_TOOL, CATEGORY_TOOL, REFUND_TOOL]
 
 
 def execute_tool(name: str, arguments: dict) -> dict:
@@ -167,6 +272,16 @@ def execute_tool(name: str, arguments: dict) -> dict:
         if not isinstance(email, str):
             raise RuntimeError(f"Expected a string email, received: {arguments!r}")
         return lookup_customer(email)
+    if name == "classify_ticket_category":
+        text = arguments.get("text")
+        if not isinstance(text, str):
+            raise RuntimeError(f"Expected a string text, received: {arguments!r}")
+        return {"category": classify_ticket_category(text)}
+    if name == "check_refund_eligibility":
+        order_id = arguments.get("order_id")
+        if not isinstance(order_id, str):
+            raise RuntimeError(f"Expected a string order_id, received: {arguments!r}")
+        return check_refund_eligibility(order_id)
     raise RuntimeError(f"Unexpected function requested: {name}")
 
 
@@ -181,6 +296,87 @@ def create_interaction(client: genai.Client, **kwargs):
                 "key in Google AI Studio and update the .env file."
             ) from None
         raise
+
+
+def parse_triage_output(ticket_id: str, final_text: str) -> dict:
+    try:
+        final = json.loads(final_text)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(
+            f"Model returned invalid JSON for ticket {ticket_id}: {final_text!r}"
+        ) from error
+    if (
+        not isinstance(final, dict)
+        or final.get("category") not in {"billing", "shipping", "bug", "other"}
+        or not isinstance(final.get("reply"), str)
+        or not final["reply"].strip()
+    ):
+        raise RuntimeError(
+            f"Model returned an invalid triage result for {ticket_id}: {final!r}"
+        )
+    return {"category": final["category"], "reply": final["reply"].strip()}
+
+
+def run_ticket(client: genai.Client, ticket: dict) -> dict:
+    ticket_input = (
+        "Triage this support ticket using the available tools:\n"
+        + json.dumps(ticket, ensure_ascii=False)
+    )
+    interaction = create_interaction(
+        client,
+        model=MODEL,
+        input=ticket_input,
+        system_instruction=SYSTEM_PROMPT,
+        tools=TOOLS,
+    )
+    tool_sequence = []
+
+    tool_rounds = 0
+    while True:
+        function_calls = [
+            step for step in interaction.steps if step.type == "function_call"
+        ]
+        if not function_calls:
+            final = parse_triage_output(ticket["ticket_id"], interaction.output_text or "")
+            return {**final, "tools": tool_sequence}
+
+        if tool_rounds == MAX_TOOL_ROUNDS:
+            LOGGER.warning(
+                "Tool-call round cap (%d) reached for ticket %s; triage is incomplete.",
+                MAX_TOOL_ROUNDS,
+                ticket["ticket_id"],
+            )
+            return {"category": None, "tools": tool_sequence, "reply": None}
+
+        function_results = []
+        for function_call in function_calls:
+            result = execute_tool(function_call.name, function_call.arguments)
+            tool_sequence.append(function_call.name)
+            function_results.append(
+                {
+                    "type": "function_result",
+                    "name": function_call.name,
+                    "call_id": function_call.id,
+                    "result": [{"type": "text", "text": json.dumps(result)}],
+                }
+            )
+
+        interaction = create_interaction(
+            client,
+            model=MODEL,
+            previous_interaction_id=interaction.id,
+            tools=TOOLS,
+            input=function_results,
+        )
+        tool_rounds += 1
+
+
+def load_tickets() -> list:
+    with TICKETS_FILE.open(encoding="utf-8") as tickets_file:
+        tickets = json.load(tickets_file)
+    if not isinstance(tickets, list) or not 10 <= len(tickets) <= 15:
+        raise RuntimeError("tickets.json must contain between 10 and 15 tickets.")
+    return tickets
 
 
 def main() -> None:
@@ -206,90 +402,12 @@ def main() -> None:
 
     print(f"SDK version: {genai.__version__}")
     print(f"Model: {MODEL}")
-    print(f"User: {USER_PROMPT}")
-
-    interaction = create_interaction(
-        client,
-        model=MODEL,
-        input=USER_PROMPT,
-        tools=TOOLS,
-        generation_config={
-            "tool_choice": {
-                "allowed_tools": {
-                    "mode": "any",
-                    "tools": ["lookup_order_status"],
-                }
-            }
-        },
-    )
-
-    tool_results = {}
-    tool_sequence = []
-    for turn_number in range(1, 5):
-        print(f"\nRaw model response (turn {turn_number}):")
-        print(interaction.model_dump_json(indent=2))
-
-        function_calls = [
-            step for step in interaction.steps if step.type == "function_call"
-        ]
-        if not function_calls:
-            final_answer = interaction.output_text or ""
-            break
-
-        function_results = []
-        for function_call in function_calls:
-            print("\nExtracted tool call:")
-            print(f"  name: {function_call.name}")
-            print(f"  arguments: {json.dumps(function_call.arguments)}")
-
-            result = execute_tool(function_call.name, function_call.arguments)
-            tool_results[function_call.name] = result
-            tool_sequence.append(function_call.name)
-            print(f"Local tool result: {json.dumps(result, indent=2)}")
-
-            function_results.append(
-                {
-                    "type": "function_result",
-                    "name": function_call.name,
-                    "call_id": function_call.id,
-                    "result": [{"type": "text", "text": json.dumps(result)}],
-                }
-            )
-
-        interaction = create_interaction(
-            client,
-            model=MODEL,
-            previous_interaction_id=interaction.id,
-            tools=TOOLS,
-            input=function_results,
-        )
-    else:
-        raise RuntimeError("Stopped after four tool rounds without a final answer.")
-
-    print(f"\nFinal answer: {final_answer}")
-
-    expected_order = lookup_order_status("A123")
-    expected_customer = lookup_customer(expected_order["customer_email"])
-    if "lookup_order_status" not in tool_sequence or "lookup_customer" not in tool_sequence:
-        raise RuntimeError(f"Expected both tools to run; got: {tool_sequence!r}")
-
-    print(f"Tool sequence: {' -> '.join(tool_sequence)}")
-    expected_facts = [
-        expected_order["status"],
-        expected_order["estimated_delivery"],
-        expected_customer["name"],
-        expected_customer["membership_tier"],
-    ]
-    missing_facts = [
-        fact for fact in expected_facts if fact.casefold() not in final_answer.casefold()
-    ]
-    if not missing_facts:
-        print("Verification: PASS (final answer matches both local tool results).")
-    else:
-        print(
-            "Verification: CHECK (these expected facts were absent from the final "
-            f"answer: {', '.join(missing_facts)})."
-        )
+    for ticket in load_tickets():
+        result = run_ticket(client, ticket)
+        print(f"\nTicket {ticket['ticket_id']}: {ticket['subject']}")
+        print(f"Category: {result['category'] or 'not produced'}")
+        print(f"Tools called: {', '.join(result['tools']) or 'none'}")
+        print(f"Drafted reply: {result['reply'] or 'not produced (tool-call limit reached)'}")
 
 
 if __name__ == "__main__":
